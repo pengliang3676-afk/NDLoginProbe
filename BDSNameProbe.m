@@ -22,7 +22,7 @@
 #import <stdlib.h>
 
 static NSString *const kNPBundle = @"com.baidu.BaiduMobileInfo";
-static NSString *const kNPVersion = @"1.2";
+static NSString *const kNPVersion = @"1.3";
 
 static os_unfair_lock g_npLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *g_npLines = nil;
@@ -451,6 +451,7 @@ static BOOL g_npMobHooked = NO;
 static BOOL g_npVoiceHooked = NO;
 static BOOL g_npMobCalled = NO;
 static BOOL g_npVoiceCalled = NO;
+static BOOL g_npAdTried = NO;
 static BOOL g_npShareHooked = NO;
 static BOOL g_npZidHooked = NO;
 static BOOL g_npKCHooked = NO;
@@ -473,6 +474,8 @@ static void NPTouchValue(Class cls, NSString *label, BOOL *done) {
     }
     NPNote([NSString stringWithFormat:@"主动调用了 %@ value", label]);
 }
+
+static void NPTryBaiduUniqueID(void);
 
 static void NPInstallObjC(void) {
     if (!g_npPasteboardHooked) {
@@ -591,6 +594,59 @@ static void NPInstallObjC(void) {
     }
     NPTouchValue(objc_getClass("BaiduMobUniqueID"), @"BaiduMobUniqueID", &g_npMobCalled);
     if (g_npVoiceHooked) NPTouchValue(objc_getClass("BDS_TTSBDSBaiduIdentity"), @"BDS_TTSBDSBaiduIdentity", &g_npVoiceCalled);
+    NPTryBaiduUniqueID();
+}
+
+static BOOL NPNoArgID(const char *types) {
+    return types && strcmp(types, "@16@0:8") == 0;
+}
+
+static BOOL NPAdSelector(const char *name) {
+    if (!name || strncmp(name, "set", 3) == 0) return NO;
+    return strstr(name, "value") || strstr(name, "Value") || strstr(name, "pasteboard") ||
+           strstr(name, "Pasteboard") || strstr(name, "unique") || strstr(name, "Unique") ||
+           strstr(name, "cuid") || strstr(name, "Cuid");
+}
+
+static void NPTryBaiduUniqueID(void) {
+    if (g_npAdTried) return;
+    Class cls = objc_getClass("BaiduUniqueID");
+    if (!cls) return;
+    g_npAdTried = YES;
+    SEL pb = @selector(_getDictFromPasteboard:);
+    if (class_getClassMethod(cls, pb)) {
+        NPHookClassMethod(cls, pb, (IMP)np_pbArg);
+        NPNote(@"已挂上 BaiduUniqueID");
+    }
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(object_getClass(cls), &count);
+    int listed = 0;
+    int called = 0;
+    for (unsigned int i = 0; methods && i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        const char *name = sel_getName(sel);
+        const char *types = method_getTypeEncoding(methods[i]);
+        if (!NPAdSelector(name)) continue;
+        if (listed < 40) {
+            NPNote([NSString stringWithFormat:@"BaiduUniqueID 方法=+%s", name]);
+            listed++;
+        }
+        if (!NPNoArgID(types) || called >= 6) continue;
+        typedef id (*NPValueIMP)(id, SEL);
+        NPValueIMP fn = (NPValueIMP)method_getImplementation(methods[i]);
+        if (!fn) continue;
+        @try {
+            id value = fn(cls, sel);
+            (void)value;
+        } @catch (NSException *e) {
+            NPNote([NSString stringWithFormat:@"主动调用 BaiduUniqueID +%s 异常 %@", name, e.name ?: @""]);
+            continue;
+        }
+        NPNote([NSString stringWithFormat:@"主动调用了 BaiduUniqueID +%s", name]);
+        called++;
+    }
+    free(methods);
+    if (listed == 0) NPNote(@"BaiduUniqueID 没有剪贴板或 value 方法");
 }
 
 static BOOL g_npListed = NO;
