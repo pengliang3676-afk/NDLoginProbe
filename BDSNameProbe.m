@@ -22,12 +22,13 @@
 #import <stdlib.h>
 
 static NSString *const kNPBundle = @"com.baidu.BaiduMobileInfo";
-static NSString *const kNPVersion = @"1.3";
+static NSString *const kNPVersion = @"1.4";
 
 static os_unfair_lock g_npLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *g_npLines = nil;
 static NSMutableSet<NSString *> *g_npSeen = nil;
 static __thread int g_npZidDepth = 0;
+static __thread int g_npSsdkDepth = 0;
 static int g_npRebindFailures = 0;
 static kern_return_t g_npLastRebindFailure = KERN_SUCCESS;
 static BOOL g_npSecHooked = NO;
@@ -257,7 +258,12 @@ static void NPLogQuery(NSString *op, CFDictionaryRef query) {
     NSString *account = NPQueryPiece(query, kSecAttrAccount);
     NSString *group = NPQueryPiece(query, kSecAttrAccessGroup);
     if (!service && !account && !group) return;
-    NSString *mark = g_npZidDepth > 0 ? @" ★zid调用期间" : @"";
+    NSMutableString *mark = [NSMutableString string];
+    if (g_npZidDepth > 0) [mark appendString:@" ★zid调用期间"];
+    if (g_npSsdkDepth > 0) [mark appendString:@" ★ssdk调用期间"];
+    if ([service containsString:@"iOSSSDK"] || [service containsString:@"SASDKUUID"]) {
+        [mark appendString:@" ★ssdk条目"];
+    }
     NPNote([NSString stringWithFormat:@"钥匙串%@ service=%@ account=%@ group=%@%@",
             op, service ?: @"-", account ?: @"-", group ?: @"-", mark]);
 }
@@ -432,6 +438,32 @@ static id np_zidEvent(id self, SEL _cmd, long long event) {
     return value;
 }
 
+static void np_ssdkVoid(id self, SEL _cmd) {
+    g_npSsdkDepth++;
+    NPVoidIMP orig = (NPVoidIMP)NPFind(self, _cmd);
+    if (orig) orig(self, _cmd);
+    g_npSsdkDepth--;
+    NPNote([NSString stringWithFormat:@"调用了 SAPIMainManager %@", NSStringFromSelector(_cmd)]);
+}
+
+static void np_ssdkBlock(id self, SEL _cmd, id block) {
+    g_npSsdkDepth++;
+    typedef void (*NPBlockIMP)(id, SEL, id);
+    NPBlockIMP orig = (NPBlockIMP)NPFind(self, _cmd);
+    if (orig) orig(self, _cmd, block);
+    g_npSsdkDepth--;
+    NPNote(@"调用了 SAPIMainManager startSSDKEngineWithCompletion:");
+}
+
+static id np_ssdkEvent(id self, SEL _cmd, long long event) {
+    g_npSsdkDepth++;
+    NPIdLongIMP orig = (NPIdLongIMP)NPFind(self, _cmd);
+    id value = orig ? orig(self, _cmd, event) : nil;
+    g_npSsdkDepth--;
+    NPNote(@"调用了 SAPIMainManager activeSSDKWithEventID:");
+    return value;
+}
+
 static void NPHookClassMethod(Class exposed, SEL sel, IMP next) {
     if (!exposed) return;
     IMP orig = NPSwizzle(object_getClass(exposed), sel, next);
@@ -562,6 +594,18 @@ static void NPInstallObjC(void) {
             NPHookInstance(main, @selector(zidForEvent:), (IMP)np_zidEvent);
             any = YES;
         }
+        if (main && class_getInstanceMethod(main, @selector(checkSSDKArgument))) {
+            NPHookInstance(main, @selector(checkSSDKArgument), (IMP)np_ssdkVoid);
+            any = YES;
+        }
+        if (main && class_getInstanceMethod(main, @selector(startSSDKEngineWithCompletion:))) {
+            NPHookInstance(main, @selector(startSSDKEngineWithCompletion:), (IMP)np_ssdkBlock);
+            any = YES;
+        }
+        if (main && class_getInstanceMethod(main, @selector(activeSSDKWithEventID:))) {
+            NPHookInstance(main, @selector(activeSSDKWithEventID:), (IMP)np_ssdkEvent);
+            any = YES;
+        }
         if (any) {
             g_npZidHooked = YES;
             NPNote(@"已挂上 ssdkZID");
@@ -686,7 +730,7 @@ static NSString *NPReport(void) {
     [out appendFormat:@"BDSNameProbe %@\n", kNPVersion];
     [out appendString:@"只记名字，不记内容。\n"];
     [out appendString:@"剪贴板名 / AppGroup组名 / UserDefaults套名 / 钥匙串 service account group。\n"];
-    [out appendString:@"带 ★zid调用期间 的，是读 sf_zid 那一下碰到的名字。\n\n"];
+    [out appendString:@"带 ★zid调用期间 的，是读 zid 那一下碰到的名字。带 ★ssdk调用期间 或 ★ssdk条目 的，是安全模块的钥匙串名字。\n\n"];
     os_unfair_lock_lock(&g_npLock);
     NSArray *lines = [g_npLines copy] ?: @[];
     os_unfair_lock_unlock(&g_npLock);

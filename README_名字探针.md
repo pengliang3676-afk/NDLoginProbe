@@ -1,4 +1,4 @@
-# BDSNameProbe 1.3
+# BDSNameProbe 1.4
 
 只记存放名字。不读剪贴板内容，不读钥匙串里的值，不读登录记录。
 
