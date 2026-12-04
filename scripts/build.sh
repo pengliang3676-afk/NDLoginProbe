@@ -8,6 +8,7 @@ COMMON=(-isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks
 ND_FW=(-framework Foundation -framework UIKit)
 BDS_FW=(-framework Foundation -framework UIKit -framework WebKit)
 CMP_FW=(-framework Foundation -framework UIKit -framework AdSupport)
+NAME_FW=(-framework Foundation -framework UIKit -framework Security)
 mkdir -p build dist
 
 build_one() {
@@ -31,7 +32,8 @@ build_one NDLoginProbe.m NDLoginProbe "${ND_FW[@]}"
 build_one BDSLoginProbe.m BDSLoginProbe "${BDS_FW[@]}"
 build_one BDSWithdrawProbe.m BDSWithdrawProbe "${BDS_FW[@]}"
 build_one BDSCompareProbe.m BDSCompareProbe "${CMP_FW[@]}"
+build_one BDSNameProbe.m BDSNameProbe "${NAME_FW[@]}"
 
-(cd dist && shasum -a 256 NDLoginProbe.dylib BDSLoginProbe.dylib BDSWithdrawProbe.dylib BDSCompareProbe.dylib > SHA256SUMS.txt)
+(cd dist && shasum -a 256 NDLoginProbe.dylib BDSLoginProbe.dylib BDSWithdrawProbe.dylib BDSCompareProbe.dylib BDSNameProbe.dylib > SHA256SUMS.txt)
 cat dist/SHA256SUMS.txt
-echo "OK dist/NDLoginProbe.dylib dist/BDSLoginProbe.dylib dist/BDSWithdrawProbe.dylib dist/BDSCompareProbe.dylib"
+echo "OK dist/NDLoginProbe.dylib dist/BDSLoginProbe.dylib dist/BDSWithdrawProbe.dylib dist/BDSCompareProbe.dylib dist/BDSNameProbe.dylib"

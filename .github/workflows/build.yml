@@ -43,3 +43,11 @@ jobs:
           dist/SHA256SUMS.txt
           BDSCompareProbe.m
           README_对比探针.md
+    - uses: actions/upload-artifact@v4
+      with:
+        name: BDSNameProbe-1.0
+        path: |
+          dist/BDSNameProbe.dylib
+          dist/SHA256SUMS.txt
+          BDSNameProbe.m
+          README_名字探针.md
