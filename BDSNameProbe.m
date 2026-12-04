@@ -22,7 +22,7 @@
 #import <stdlib.h>
 
 static NSString *const kNPBundle = @"com.baidu.BaiduMobileInfo";
-static NSString *const kNPVersion = @"1.0";
+static NSString *const kNPVersion = @"1.1";
 
 static os_unfair_lock g_npLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *g_npLines = nil;
@@ -449,9 +449,30 @@ static BOOL g_npGroupHooked = NO;
 static BOOL g_npSuiteHooked = NO;
 static BOOL g_npMobHooked = NO;
 static BOOL g_npVoiceHooked = NO;
+static BOOL g_npMobCalled = NO;
+static BOOL g_npVoiceCalled = NO;
 static BOOL g_npShareHooked = NO;
 static BOOL g_npZidHooked = NO;
 static BOOL g_npKCHooked = NO;
+
+static void NPTouchValue(Class cls, NSString *label, BOOL *done) {
+    if (!cls || !done || *done) return;
+    SEL sel = @selector(value);
+    Method method = class_getClassMethod(cls, sel);
+    if (!method) return;
+    typedef id (*NPValueIMP)(id, SEL);
+    NPValueIMP fn = (NPValueIMP)method_getImplementation(method);
+    if (!fn) return;
+    *done = YES;
+    @try {
+        id value = fn(cls, sel);
+        (void)value;
+    } @catch (NSException *e) {
+        NPNote([NSString stringWithFormat:@"主动调用 %@ value 异常 %@", label, e.name ?: @""]);
+        return;
+    }
+    NPNote([NSString stringWithFormat:@"主动调用了 %@ value", label]);
+}
 
 static void NPInstallObjC(void) {
     if (!g_npPasteboardHooked) {
@@ -565,6 +586,8 @@ static void NPInstallObjC(void) {
             NPNote(@"已挂上 钥匙串对象名字");
         }
     }
+    if (g_npMobHooked) NPTouchValue(objc_getClass("BaiduMobUniqueID"), @"BaiduMobUniqueID", &g_npMobCalled);
+    if (g_npVoiceHooked) NPTouchValue(objc_getClass("BDS_TTSBDSBaiduIdentity"), @"BDS_TTSBDSBaiduIdentity", &g_npVoiceCalled);
 }
 
 static NSString *NPReport(void) {
@@ -624,6 +647,7 @@ static UIWindowScene *NPScene(void) {
 @end
 @implementation NPTap
 - (void)tap {
+    NPInstallObjC();
     NSString *report = NPReport();
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *name = [NSString stringWithFormat:@"BDSNameProbe_%@.txt",
@@ -687,8 +711,8 @@ static void np_start(void) {
     NPInstallSecItem();
     NPInstallObjC();
     dispatch_async(dispatch_get_main_queue(), ^{
-        for (int i = 1; i <= 8; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * NSEC_PER_SEC)),
+        for (int i = 1; i <= 40; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ NPInstallObjC(); });
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
