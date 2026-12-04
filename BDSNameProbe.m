@@ -1,10 +1,10 @@
 //
 //  BDSNameProbe.m  —  只记存放名字（剪贴板名、App Group 组名、钥匙串条目名）
 //
-//  版本：1.0
+//  版本：1.5
 //  目标：com.baidu.BaiduMobileInfo
 //  不读剪贴板内容，不读钥匙串里的值，不读登录记录。
-//  打开极速后进一次登录页，再点「名字」把文本发出来。
+//  上号过程中持续记名字；点「名字」时再把极速还能看见的整体列一遍。
 //
 
 #import <Foundation/Foundation.h>
@@ -22,11 +22,13 @@
 #import <stdlib.h>
 
 static NSString *const kNPBundle = @"com.baidu.BaiduMobileInfo";
-static NSString *const kNPVersion = @"1.4";
+static NSString *const kNPVersion = @"1.5";
 
 static os_unfair_lock g_npLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *g_npLines = nil;
 static NSMutableSet<NSString *> *g_npSeen = nil;
+static NSMutableSet<NSString *> *g_npSuites = nil;
+static NSMutableSet<NSString *> *g_npGroups = nil;
 static __thread int g_npZidDepth = 0;
 static __thread int g_npSsdkDepth = 0;
 static int g_npRebindFailures = 0;
@@ -221,6 +223,22 @@ static NSString *NPShort(NSString *text) {
     return text;
 }
 
+static void NPRememberSuite(NSString *name) {
+    if (name.length == 0) return;
+    os_unfair_lock_lock(&g_npLock);
+    if (!g_npSuites) g_npSuites = [NSMutableSet set];
+    [g_npSuites addObject:name];
+    os_unfair_lock_unlock(&g_npLock);
+}
+
+static void NPRememberGroup(NSString *name) {
+    if (name.length == 0) return;
+    os_unfair_lock_lock(&g_npLock);
+    if (!g_npGroups) g_npGroups = [NSMutableSet set];
+    [g_npGroups addObject:name];
+    os_unfair_lock_unlock(&g_npLock);
+}
+
 static void NPNote(NSString *line) {
     if (line.length == 0) return;
     os_unfair_lock_lock(&g_npLock);
@@ -228,7 +246,7 @@ static void NPNote(NSString *line) {
         g_npLines = [NSMutableArray array];
         g_npSeen = [NSMutableSet set];
     }
-    if (g_npLines.count >= 600) {
+    if (g_npLines.count >= 4000) {
         os_unfair_lock_unlock(&g_npLock);
         return;
     }
@@ -360,14 +378,20 @@ static id np_pasteboard(id self, SEL _cmd, id name, BOOL create) {
 
 static NSURL *np_groupURL(id self, SEL _cmd, id ident) {
     NSString *shown = [ident isKindOfClass:NSString.class] ? NPShort((NSString *)ident) : nil;
-    if (shown) NPNote([NSString stringWithFormat:@"AppGroup组名=%@", shown]);
+    if (shown) {
+        NPNote([NSString stringWithFormat:@"AppGroup组名=%@", shown]);
+        NPRememberGroup((NSString *)ident);
+    }
     NPURLIMP orig = (NPURLIMP)NPFind(self, _cmd);
     return orig ? orig(self, _cmd, ident) : nil;
 }
 
 static id np_suite(id self, SEL _cmd, id name) {
     NSString *shown = [name isKindOfClass:NSString.class] ? NPShort((NSString *)name) : nil;
-    if (shown) NPNote([NSString stringWithFormat:@"UserDefaults套名=%@", shown]);
+    if (shown) {
+        NPNote([NSString stringWithFormat:@"UserDefaults套名=%@", shown]);
+        NPRememberSuite((NSString *)name);
+    }
     NPIdIdIMP orig = (NPIdIdIMP)NPFind(self, _cmd);
     return orig ? orig(self, _cmd, name) : nil;
 }
@@ -395,6 +419,7 @@ static id np_appGroupID(id self, SEL _cmd) {
     id value = orig ? orig(self, _cmd) : nil;
     NSString *shown = [value isKindOfClass:NSString.class] ? NPShort((NSString *)value) : nil;
     NPNote([NSString stringWithFormat:@"SAPILoginShareService.appGroupID=%@", shown ?: @"(空)"]);
+    if ([value isKindOfClass:NSString.class]) NPRememberGroup((NSString *)value);
     return value;
 }
 
@@ -725,16 +750,311 @@ static void NPListLoaded(void) {
     }
 }
 
+static NSString *NPAttrStr(NSDictionary *attrs, CFStringRef key) {
+    id value = attrs[(__bridge id)key];
+    if ([value isKindOfClass:NSString.class]) return NPShort((NSString *)value);
+    if ([value isKindOfClass:NSData.class]) {
+        return [NSString stringWithFormat:@"(data len=%lu)", (unsigned long)[(NSData *)value length]];
+    }
+    return nil;
+}
+
+static void NPInventoryKeychain(void) {
+    NPNote(@"======== 整体盘点·钥匙串 ========");
+    if (!g_npOrigCopy) {
+        NPNote(@"钥匙串盘点=钩子还没装上");
+        return;
+    }
+    NSArray *classes = @[
+        @[@"通用密码", (__bridge id)kSecClassGenericPassword],
+        @[@"网络密码", (__bridge id)kSecClassInternetPassword],
+        @[@"密钥", (__bridge id)kSecClassKey],
+        @[@"证书", (__bridge id)kSecClassCertificate],
+        @[@"身份", (__bridge id)kSecClassIdentity],
+    ];
+    int total = 0;
+    for (NSArray *pair in classes) {
+        NSString *tag = pair[0];
+        id cls = pair[1];
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: cls,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+            (__bridge id)kSecReturnAttributes: @YES,
+            (__bridge id)kSecReturnData: @NO
+        };
+        CFTypeRef result = NULL;
+        OSStatus st = g_npOrigCopy((__bridge CFDictionaryRef)query, &result);
+        if (st == errSecItemNotFound) {
+            NPNote([NSString stringWithFormat:@"钥匙串盘点 %@ 条数=0", tag]);
+            continue;
+        }
+        if (st != errSecSuccess || !result) {
+            NPNote([NSString stringWithFormat:@"钥匙串盘点 %@ 状态=%d", tag, (int)st]);
+            if (result) CFRelease(result);
+            continue;
+        }
+        NSArray *items = nil;
+        if (CFGetTypeID(result) == CFArrayGetTypeID()) {
+            items = (__bridge NSArray *)result;
+        } else if (CFGetTypeID(result) == CFDictionaryGetTypeID()) {
+            items = @[ (__bridge NSDictionary *)result ];
+        }
+        int count = 0;
+        for (id item in items) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *attrs = (NSDictionary *)item;
+            NSString *service = NPAttrStr(attrs, kSecAttrService) ?: @"-";
+            NSString *account = NPAttrStr(attrs, kSecAttrAccount) ?: @"-";
+            NSString *group = NPAttrStr(attrs, kSecAttrAccessGroup) ?: @"-";
+            NSString *server = NPAttrStr(attrs, kSecAttrServer);
+            NSString *label = NPAttrStr(attrs, kSecAttrLabel);
+            NSMutableString *line = [NSMutableString stringWithFormat:
+                @"钥匙串现有 %@ service=%@ account=%@ group=%@", tag, service, account, group];
+            if (server.length) [line appendFormat:@" server=%@", server];
+            if (label.length) [line appendFormat:@" label=%@", label];
+            NPNote(line);
+            count++;
+            total++;
+            if (count >= 400) {
+                NPNote([NSString stringWithFormat:@"钥匙串盘点 %@ 已截断", tag]);
+                break;
+            }
+        }
+        NPNote([NSString stringWithFormat:@"钥匙串盘点 %@ 条数=%d", tag, count]);
+        CFRelease(result);
+    }
+    NPNote([NSString stringWithFormat:@"钥匙串盘点 合计=%d", total]);
+}
+
+static void NPInventoryPasteboards(void) {
+    NPNote(@"======== 整体盘点·剪贴板 ========");
+    Class PB = objc_getClass("UIPasteboard");
+    SEL getSel = @selector(pasteboardWithName:create:);
+    if (!PB || ![PB respondsToSelector:getSel]) {
+        NPNote(@"剪贴板盘点=接口还不可用");
+        return;
+    }
+    typedef UIPasteboard *(*NPGetPB)(id, SEL, NSString *, BOOL);
+    NPGetPB getPB = (NPGetPB)[PB methodForSelector:getSel];
+    NSMutableArray *names = [NSMutableArray array];
+    for (int i = 0; i < 100; i++) {
+        [names addObject:[NSString stringWithFormat:@"org.OpenUDID.slot.%d", i]];
+    }
+    [names addObject:@"com.baidu.mtj.pasteboard.cuid.name"];
+    os_unfair_lock_lock(&g_npLock);
+    NSArray *live = [g_npLines copy] ?: @[];
+    os_unfair_lock_unlock(&g_npLock);
+    for (NSString *line in live) {
+        if (![line hasPrefix:@"剪贴板名="]) continue;
+        NSString *name = [line substringFromIndex:5];
+        if (name.length && ![names containsObject:name]) [names addObject:name];
+    }
+    int had = 0, missing = 0;
+    for (NSString *name in names) {
+        @try {
+            UIPasteboard *pb = getPB(PB, getSel, name, NO);
+            if (!pb) { missing++; continue; }
+            NSUInteger n = 0;
+            @try { n = pb.numberOfItems; } @catch (NSException *e) {}
+            if (n == 0) {
+                NPNote([NSString stringWithFormat:@"剪贴板现有 %@ 条目=0", name]);
+            } else {
+                NPNote([NSString stringWithFormat:@"剪贴板现有 %@ 条目=%lu", name, (unsigned long)n]);
+                had++;
+            }
+        } @catch (NSException *e) {
+            NPNote([NSString stringWithFormat:@"剪贴板现有 %@ 异常=%@", name, e.name ?: @""]);
+        }
+    }
+    NPNote([NSString stringWithFormat:@"剪贴板盘点 有内容=%d 空或不存在=%d 查了=%lu",
+            had, missing, (unsigned long)names.count]);
+}
+
+static BOOL NPIsAppleSuite(NSString *name) {
+    return [name hasPrefix:@"com.apple."] ||
+           [name hasPrefix:@"/var/mobile/Library/Preferences/com.apple."];
+}
+
+static void NPInventoryOneSuite(NSString *name) {
+    if (name.length == 0) return;
+    if (NPIsAppleSuite(name)) {
+        NPNote([NSString stringWithFormat:@"套件跳过苹果套=%@", name]);
+        return;
+    }
+    NSUserDefaults *suite = nil;
+    @try {
+        suite = [[NSUserDefaults alloc] initWithSuiteName:name];
+    } @catch (NSException *e) {
+        NPNote([NSString stringWithFormat:@"套件 %@ 打开异常=%@", name, e.name ?: @""]);
+        return;
+    }
+    if (!suite) {
+        NPNote([NSString stringWithFormat:@"套件 %@ 打不开", name]);
+        return;
+    }
+    NSDictionary *dict = nil;
+    @try { dict = suite.dictionaryRepresentation; } @catch (NSException *e) {}
+    if (![dict isKindOfClass:NSDictionary.class]) {
+        NPNote([NSString stringWithFormat:@"套件 %@ 键数=0", name]);
+        return;
+    }
+    NSArray *keys = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    int logged = 0;
+    for (id key in keys) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        NSString *k = (NSString *)key;
+        if ([k hasPrefix:@"Apple"] || [k hasPrefix:@"NS"] || [k hasPrefix:@"PK"] ||
+            [k hasPrefix:@"com.apple."] || [k hasPrefix:@"WebKit"]) continue;
+        NPNote([NSString stringWithFormat:@"套件键 %@ = %@", name, NPShort(k) ?: k]);
+        logged++;
+        if (logged >= 300) {
+            NPNote([NSString stringWithFormat:@"套件 %@ 键已截断", name]);
+            break;
+        }
+    }
+    NPNote([NSString stringWithFormat:@"套件 %@ 键数=%d 总键=%lu",
+            name, logged, (unsigned long)keys.count]);
+}
+
+static void NPInventorySuites(void) {
+    NPNote(@"======== 整体盘点·套件键 ========");
+    NSMutableSet *names = [NSMutableSet setWithArray:@[
+        @"group.com.baidu.BaiduMobileInfo",
+        @"Pyramid2_0",
+        @"com.baidu.ABTest",
+        @"BBANightMode",
+        @"com.baidu.services.sessionmanager",
+        @"com.baidu.BBASchemeDispatcher",
+        @"IM_UserDefaults",
+        @"BPPushUploadUserDefaults",
+        @"com.baidu.GrowthSystemWealthVideoTalos.SharedStorage.GlobalSharedValues",
+        kNPBundle
+    ]];
+    os_unfair_lock_lock(&g_npLock);
+    if (g_npSuites.count) [names unionSet:g_npSuites];
+    os_unfair_lock_unlock(&g_npLock);
+    NSArray *sorted = [[names allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in sorted) NPInventoryOneSuite(name);
+    NSUserDefaults *std = NSUserDefaults.standardUserDefaults;
+    NSDictionary *dict = std.dictionaryRepresentation;
+    int logged = 0;
+    for (id key in [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        NSString *k = ((NSString *)key).lowercaseString;
+        if (![k containsString:@"baidu"] && ![k containsString:@"sapi"] &&
+            ![k containsString:@"cuid"] && ![k containsString:@"mtj"] &&
+            ![k containsString:@"utdid"] && ![k containsString:@"passport"] &&
+            ![k containsString:@"bba"] && ![k containsString:@"openuid"] &&
+            ![k containsString:@"vip"] && ![k containsString:@"login"]) continue;
+        NPNote([NSString stringWithFormat:@"标准套件键=%@", NPShort((NSString *)key) ?: key]);
+        logged++;
+        if (logged >= 200) break;
+    }
+    NPNote([NSString stringWithFormat:@"标准套件 百度相关键=%d", logged]);
+}
+
+static void NPInventoryAppGroups(void) {
+    NPNote(@"======== 整体盘点·AppGroup文件 ========");
+    NSMutableSet *names = [NSMutableSet setWithObject:@"group.com.baidu.BaiduMobileInfo"];
+    os_unfair_lock_lock(&g_npLock);
+    if (g_npGroups.count) [names unionSet:g_npGroups];
+    os_unfair_lock_unlock(&g_npLock);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *name in [[names allObjects] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSURL *url = nil;
+        @try {
+            url = [fm containerURLForSecurityApplicationGroupIdentifier:name];
+        } @catch (NSException *e) {}
+        if (!url) {
+            NPNote([NSString stringWithFormat:@"AppGroup %@ 路径=(空)", name]);
+            continue;
+        }
+        NPNote([NSString stringWithFormat:@"AppGroup %@ 根=%@", name, NPShort(url.path) ?: @"(路径过长)"]);
+        NSDirectoryEnumerator *en = [fm enumeratorAtURL:url
+                             includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                options:0
+                                           errorHandler:^BOOL(NSURL *errURL, NSError *error) {
+            (void)errURL; (void)error; return YES;
+        }];
+        int files = 0;
+        for (NSURL *item in en) {
+            NSNumber *isDir = nil;
+            [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+            if (isDir.boolValue) continue;
+            NSString *rel = [item.path stringByReplacingOccurrencesOfString:url.path withString:@""];
+            if ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+            NPNote([NSString stringWithFormat:@"AppGroup文件 %@ = %@", name, NPShort(rel) ?: @"(过长)"]);
+            files++;
+            if (files >= 400) {
+                NPNote([NSString stringWithFormat:@"AppGroup %@ 文件已截断", name]);
+                break;
+            }
+        }
+        NPNote([NSString stringWithFormat:@"AppGroup %@ 文件数=%d", name, files]);
+    }
+}
+
+static void NPInventoryUbiquitous(void) {
+    NPNote(@"======== 整体盘点·iCloud键值 ========");
+    NSDictionary *dict = nil;
+    @try {
+        dict = NSUbiquitousKeyValueStore.defaultStore.dictionaryRepresentation;
+    } @catch (NSException *e) {
+        NPNote([NSString stringWithFormat:@"iCloud键值 异常=%@", e.name ?: @""]);
+        return;
+    }
+    if (![dict isKindOfClass:NSDictionary.class] || dict.count == 0) {
+        NPNote(@"iCloud键值 键数=0");
+        return;
+    }
+    int logged = 0;
+    for (id key in [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        NPNote([NSString stringWithFormat:@"iCloud键=%@", NPShort((NSString *)key) ?: key]);
+        logged++;
+        if (logged >= 200) break;
+    }
+    NPNote([NSString stringWithFormat:@"iCloud键值 键数=%d", logged]);
+}
+
+static void NPInventoryCookies(void) {
+    NPNote(@"======== 整体盘点·Cookie ========");
+    NSHTTPCookieStorage *store = NSHTTPCookieStorage.sharedHTTPCookieStorage;
+    NSArray *cookies = store.cookies ?: @[];
+    int logged = 0;
+    for (NSHTTPCookie *cookie in cookies) {
+        if (![cookie isKindOfClass:NSHTTPCookie.class]) continue;
+        NPNote([NSString stringWithFormat:@"Cookie名=%@ 域=%@",
+                NPShort(cookie.name) ?: @"-", NPShort(cookie.domain) ?: @"-"]);
+        logged++;
+        if (logged >= 300) {
+            NPNote(@"Cookie 已截断");
+            break;
+        }
+    }
+    NPNote([NSString stringWithFormat:@"Cookie 条数=%d", logged]);
+}
+
+static void NPInventoryAll(void) {
+    NPInventoryKeychain();
+    NPInventoryPasteboards();
+    NPInventorySuites();
+    NPInventoryAppGroups();
+    NPInventoryUbiquitous();
+    NPInventoryCookies();
+    NPNote(@"======== 整体盘点结束 ========");
+}
+
 static NSString *NPReport(void) {
     NSMutableString *out = [NSMutableString string];
     [out appendFormat:@"BDSNameProbe %@\n", kNPVersion];
     [out appendString:@"只记名字，不记内容。\n"];
-    [out appendString:@"剪贴板名 / AppGroup组名 / UserDefaults套名 / 钥匙串 service account group。\n"];
-    [out appendString:@"带 ★zid调用期间 的，是读 zid 那一下碰到的名字。带 ★ssdk调用期间 或 ★ssdk条目 的，是安全模块的钥匙串名字。\n\n"];
+    [out appendString:@"上号过程中的读写名字在前；点导出时的整体盘点在后。\n"];
+    [out appendString:@"钥匙串 / 剪贴板 / 套件键 / AppGroup文件 / iCloud键 / Cookie名和域。\n\n"];
     os_unfair_lock_lock(&g_npLock);
     NSArray *lines = [g_npLines copy] ?: @[];
     os_unfair_lock_unlock(&g_npLock);
-    if (lines.count == 0) [out appendString:@"(还没有记到名字。进一次登录页再导出。)\n"];
+    if (lines.count == 0) [out appendString:@"(还没有记到名字。上完号再点导出。)\n"];
     for (NSString *line in lines) [out appendFormat:@"%@\n", line];
     return out;
 }
@@ -784,6 +1104,7 @@ static UIWindowScene *NPScene(void) {
 - (void)tap {
     NPInstallObjC();
     NPListLoaded();
+    NPInventoryAll();
     NSString *report = NPReport();
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *name = [NSString stringWithFormat:@"BDSNameProbe_%@.txt",
