@@ -22,7 +22,7 @@
 #import <stdlib.h>
 
 static NSString *const kNPBundle = @"com.baidu.BaiduMobileInfo";
-static NSString *const kNPVersion = @"1.1";
+static NSString *const kNPVersion = @"1.2";
 
 static os_unfair_lock g_npLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *g_npLines = nil;
@@ -509,6 +509,9 @@ static void NPInstallObjC(void) {
             NPHookClassMethod(cls, sel, (IMP)np_pbArg);
             g_npMobHooked = YES;
             NPNote(@"已挂上 BaiduMobUniqueID");
+        } else if (cls) {
+            g_npMobHooked = YES;
+            NPNote(@"BaiduMobUniqueID 在，但没有剪贴板读取方法");
         }
     }
     if (!g_npVoiceHooked) {
@@ -586,8 +589,40 @@ static void NPInstallObjC(void) {
             NPNote(@"已挂上 钥匙串对象名字");
         }
     }
-    if (g_npMobHooked) NPTouchValue(objc_getClass("BaiduMobUniqueID"), @"BaiduMobUniqueID", &g_npMobCalled);
+    NPTouchValue(objc_getClass("BaiduMobUniqueID"), @"BaiduMobUniqueID", &g_npMobCalled);
     if (g_npVoiceHooked) NPTouchValue(objc_getClass("BDS_TTSBDSBaiduIdentity"), @"BDS_TTSBDSBaiduIdentity", &g_npVoiceCalled);
+}
+
+static BOOL g_npListed = NO;
+
+static void NPListLoaded(void) {
+    if (g_npListed) return;
+    g_npListed = YES;
+    Class mob = objc_getClass("BaiduMobUniqueID");
+    NPNote([NSString stringWithFormat:@"BaiduMobUniqueID 类=%@", mob ? @"在" : @"不在"]);
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    int logged = 0;
+    for (unsigned int i = 0; classes && i < count && logged < 60; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!name) continue;
+        if (!strstr(name, "Unique") && !strstr(name, "Pasteboard") && !strstr(name, "pasteboard")) continue;
+        NPNote([NSString stringWithFormat:@"类在进程里=%s", name]);
+        logged++;
+    }
+    free(classes);
+    uint32_t images = _dyld_image_count();
+    int imgs = 0;
+    for (uint32_t i = 0; i < images && imgs < 30; i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path) continue;
+        if (!strstr(path, "BaiduMob") && !strstr(path, "MobAd") && !strstr(path, "mtj") &&
+            !strstr(path, "MTJ") && !strstr(path, "Unique")) continue;
+        NSString *shown = [NSString stringWithUTF8String:path] ?: @"";
+        if (shown.length > 140) shown = [shown substringFromIndex:shown.length - 140];
+        NPNote([NSString stringWithFormat:@"模块=%@", shown]);
+        imgs++;
+    }
 }
 
 static NSString *NPReport(void) {
@@ -648,6 +683,7 @@ static UIWindowScene *NPScene(void) {
 @implementation NPTap
 - (void)tap {
     NPInstallObjC();
+    NPListLoaded();
     NSString *report = NPReport();
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *name = [NSString stringWithFormat:@"BDSNameProbe_%@.txt",
