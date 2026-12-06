@@ -8,7 +8,7 @@ COMMON=(-isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks
 ND_FW=(-framework Foundation -framework UIKit)
 BDS_FW=(-framework Foundation -framework UIKit -framework WebKit)
 CMP_FW=(-framework Foundation -framework UIKit -framework AdSupport)
-NAME_FW=(-framework Foundation -framework UIKit -framework Security)
+NAME_FW=(-framework Foundation -framework UIKit -framework Security -framework WebKit)
 mkdir -p build dist
 
 build_one() {
